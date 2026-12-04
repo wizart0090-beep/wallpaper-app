@@ -14,9 +14,7 @@ jobs:
       - name: Generate project
         run: |
           set -e
-          test -f crimson_eye.html || { echo "Нет файла crimson_eye.html в корне репозитория"; exit 1; }
-          mkdir -p app/src/main/java/com/crimson/eye app/src/main/res/xml app/src/main/res/values app/src/main/assets
-          cp crimson_eye.html app/src/main/assets/crimson_eye.html
+          mkdir -p app/src/main/java/com/crimson/eye app/src/main/res/xml app/src/main/res/values
 
           cat > settings.gradle.kts <<'EOF'
           pluginManagement {
@@ -66,7 +64,7 @@ jobs:
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-feature android:name="android.software.live_wallpaper" android:required="true" />
               <application
-                  android:label="Crimson Eye"
+                  android:label="HTML Обои"
                   android:icon="@android:drawable/ic_menu_view">
                   <activity
                       android:name=".MainActivity"
@@ -101,7 +99,7 @@ jobs:
           cat > app/src/main/res/values/strings.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
-              <string name="wallpaper_desc">Crimson Eye</string>
+              <string name="wallpaper_desc">HTML Обои</string>
           </resources>
           EOF
 
@@ -125,7 +123,6 @@ jobs:
           import java.io.File
 
           class MainActivity : Activity() {
-              private val builtIn = "Crimson Eye (встроенный)"
               private lateinit var list: ListView
               private var names = listOf<String>()
 
@@ -156,16 +153,23 @@ jobs:
 
                   val set = Button(this)
                   set.text = "Поставить на обои"
-                  set.setOnClickListener { openWallpaper() }
+                  set.setOnClickListener {
+                      val cur = prefs().getString("file", "") ?: ""
+                      if (cur.isEmpty()) {
+                          Toast.makeText(this, "Сначала добавь и выбери HTML", Toast.LENGTH_LONG).show()
+                      } else {
+                          openWallpaper()
+                      }
+                  }
                   root.addView(set)
 
                   list = ListView(this)
                   list.choiceMode = ListView.CHOICE_MODE_SINGLE
                   list.setOnItemClickListener { _, _, pos, _ ->
-                      select(if (pos == 0) "" else names[pos])
+                      select(names[pos])
                   }
                   list.setOnItemLongClickListener { _, _, pos, _ ->
-                      if (pos > 0) confirmDelete(names[pos])
+                      confirmDelete(names[pos])
                       true
                   }
                   root.addView(list, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
@@ -175,10 +179,11 @@ jobs:
               }
 
               private fun refresh() {
-                  names = listOf(builtIn) + (dir().list()?.sorted() ?: emptyList<String>())
+                  names = dir().list()?.sorted() ?: emptyList<String>()
                   list.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_single_choice, names)
                   val cur = prefs().getString("file", "") ?: ""
-                  list.setItemChecked(names.indexOf(cur).coerceAtLeast(0), true)
+                  val idx = names.indexOf(cur)
+                  if (idx >= 0) list.setItemChecked(idx, true)
               }
 
               private fun select(name: String) {
@@ -274,7 +279,6 @@ jobs:
                   private var web: WebView? = null
                   private var visible = false
                   private var stamp = -1L
-                  private var custom = false
                   private var sm: SensorManager? = null
                   private val density = resources.displayMetrics.density
 
@@ -305,11 +309,10 @@ jobs:
                       stamp = s
                       val name = p.getString("file", "") ?: ""
                       val f = File(File(filesDir, "html"), name)
-                      custom = name.isNotEmpty() && f.isFile
-                      if (custom) {
+                      if (name.isNotEmpty() && f.isFile) {
                           web?.loadDataWithBaseURL("https://wallpaper.local/", f.readText(), "text/html", "utf-8", null)
                       } else {
-                          web?.loadUrl("file:///android_asset/crimson_eye.html")
+                          web?.loadData("<body style='background:#000'></body>", "text/html", "utf-8")
                       }
                   }
 
@@ -358,24 +361,21 @@ jobs:
                   }
 
                   override fun onTouchEvent(event: MotionEvent) {
-                      if (custom) {
-                          web?.dispatchTouchEvent(event)
-                          return
-                      }
+                      web?.dispatchTouchEvent(event)
                       val x = event.x / density
                       val y = event.y / density
                       val a = event.actionMasked
                       val isDown = a != MotionEvent.ACTION_UP && a != MotionEvent.ACTION_CANCEL
-                      var js = "setTarget(" + x + "," + y + ");down=" + isDown + ";"
+                      var js = "if(typeof setTarget==='function'){setTarget(" + x + "," + y + ");down=" + isDown + ";"
                       if (a == MotionEvent.ACTION_DOWN) js += "glitch=1;"
+                      js += "}"
                       web?.evaluateJavascript(js, null)
                   }
 
                   override fun onSensorChanged(e: SensorEvent) {
                       val gx = (-e.values[0] / 5f).coerceIn(-1f, 1f)
                       val gy = ((e.values[2] - 5f) / 5f).coerceIn(-1f, 1f)
-                      if (custom) return
-                      web?.evaluateJavascript("gyro.on=true;gyro.x=" + gx + ";gyro.y=" + gy + ";", null)
+                      web?.evaluateJavascript("if(typeof gyro=='object'){gyro.on=true;gyro.x=" + gx + ";gyro.y=" + gy + ";}", null)
                   }
 
                   override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
@@ -397,5 +397,5 @@ jobs:
       - run: gradle assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4
         with:
-          name: crimson-eye-apk
+          name: html-wallpaper-apk
           path: app/build/outputs/apk/debug/app-debug.apk
