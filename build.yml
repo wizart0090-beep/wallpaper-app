@@ -1,0 +1,401 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Generate project
+        run: |
+          set -e
+          test -f crimson_eye.html || { echo "Нет файла crimson_eye.html в корне репозитория"; exit 1; }
+          mkdir -p app/src/main/java/com/crimson/eye app/src/main/res/xml app/src/main/res/values app/src/main/assets
+          cp crimson_eye.html app/src/main/assets/crimson_eye.html
+
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "CrimsonEye"
+          include(":app")
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+
+          echo "org.gradle.jvmargs=-Xmx2g" > gradle.properties
+
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.crimson.eye"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.crimson.eye"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 2
+                  versionName = "2.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-feature android:name="android.software.live_wallpaper" android:required="true" />
+              <application
+                  android:label="Crimson Eye"
+                  android:icon="@android:drawable/ic_menu_view">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:theme="@android:style/Theme.Material.NoActionBar">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".EyeWallpaperService"
+                      android:exported="true"
+                      android:permission="android.permission.BIND_WALLPAPER">
+                      <intent-filter>
+                          <action android:name="android.service.wallpaper.WallpaperService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.service.wallpaper"
+                          android:resource="@xml/wallpaper" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/res/xml/wallpaper.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <wallpaper xmlns:android="http://schemas.android.com/apk/res/android"
+              android:description="@string/wallpaper_desc" />
+          EOF
+
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="wallpaper_desc">Crimson Eye</string>
+          </resources>
+          EOF
+
+          cat > app/src/main/java/com/crimson/eye/MainActivity.kt <<'EOF'
+          package com.crimson.eye
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.app.WallpaperManager
+          import android.content.ComponentName
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.OpenableColumns
+          import android.widget.ArrayAdapter
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ListView
+          import android.widget.TextView
+          import android.widget.Toast
+          import java.io.File
+
+          class MainActivity : Activity() {
+              private val builtIn = "Crimson Eye (встроенный)"
+              private lateinit var list: ListView
+              private var names = listOf<String>()
+
+              private fun dir() = File(filesDir, "html").apply { mkdirs() }
+              private fun prefs() = getSharedPreferences("wp", MODE_PRIVATE)
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.fitsSystemWindows = true
+                  root.setPadding(32, 32, 32, 32)
+
+                  val title = TextView(this)
+                  title.text = "Нажми на HTML, чтобы выбрать. Долгое нажатие удаляет."
+                  title.textSize = 16f
+                  root.addView(title)
+
+                  val add = Button(this)
+                  add.text = "Добавить HTML"
+                  add.setOnClickListener {
+                      val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
+                      i.addCategory(Intent.CATEGORY_OPENABLE)
+                      i.type = "*/*"
+                      startActivityForResult(i, 1)
+                  }
+                  root.addView(add)
+
+                  val set = Button(this)
+                  set.text = "Поставить на обои"
+                  set.setOnClickListener { openWallpaper() }
+                  root.addView(set)
+
+                  list = ListView(this)
+                  list.choiceMode = ListView.CHOICE_MODE_SINGLE
+                  list.setOnItemClickListener { _, _, pos, _ ->
+                      select(if (pos == 0) "" else names[pos])
+                  }
+                  list.setOnItemLongClickListener { _, _, pos, _ ->
+                      if (pos > 0) confirmDelete(names[pos])
+                      true
+                  }
+                  root.addView(list, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+
+                  setContentView(root)
+                  refresh()
+              }
+
+              private fun refresh() {
+                  names = listOf(builtIn) + (dir().list()?.sorted() ?: emptyList<String>())
+                  list.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_single_choice, names)
+                  val cur = prefs().getString("file", "") ?: ""
+                  list.setItemChecked(names.indexOf(cur).coerceAtLeast(0), true)
+              }
+
+              private fun select(name: String) {
+                  prefs().edit().putString("file", name).putLong("stamp", System.currentTimeMillis()).apply()
+              }
+
+              private fun confirmDelete(name: String) {
+                  AlertDialog.Builder(this)
+                      .setMessage("Удалить " + name + "?")
+                      .setPositiveButton("Удалить") { _, _ ->
+                          File(dir(), name).delete()
+                          if (prefs().getString("file", "") == name) select("")
+                          refresh()
+                      }
+                      .setNegativeButton("Отмена", null)
+                      .show()
+              }
+
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  val uri = data?.data ?: return
+                  if (requestCode != 1 || resultCode != RESULT_OK) return
+                  try {
+                      val name = fileName(uri)
+                      val lower = name.lowercase()
+                      if (!lower.endsWith(".html") && !lower.endsWith(".htm")) {
+                          Toast.makeText(this, "Это не HTML файл", Toast.LENGTH_LONG).show()
+                          return
+                      }
+                      contentResolver.openInputStream(uri)!!.use { input ->
+                          File(dir(), name).outputStream().use { input.copyTo(it) }
+                      }
+                      select(name)
+                      refresh()
+                  } catch (e: Exception) {
+                      Toast.makeText(this, "Не удалось открыть файл", Toast.LENGTH_LONG).show()
+                  }
+              }
+
+              private fun fileName(uri: Uri): String {
+                  var name: String? = null
+                  contentResolver.query(uri, null, null, null, null)?.use { c ->
+                      val col = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                      if (col >= 0 && c.moveToFirst()) name = c.getString(col)
+                  }
+                  return (name ?: "wallpaper.html").replace('/', '_')
+              }
+
+              private fun openWallpaper() {
+                  try {
+                      val i = Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER)
+                      i.putExtra(
+                          WallpaperManager.EXTRA_LIVE_WALLPAPER_COMPONENT,
+                          ComponentName(this, EyeWallpaperService::class.java)
+                      )
+                      startActivity(i)
+                  } catch (e: Exception) {
+                      try {
+                          startActivity(Intent(WallpaperManager.ACTION_LIVE_WALLPAPER_CHOOSER))
+                      } catch (e2: Exception) {
+                          Toast.makeText(this, "Телефон не открыл выбор обоев", Toast.LENGTH_LONG).show()
+                      }
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/crimson/eye/EyeWallpaperService.kt <<'EOF'
+          package com.crimson.eye
+
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.hardware.Sensor
+          import android.hardware.SensorEvent
+          import android.hardware.SensorEventListener
+          import android.hardware.SensorManager
+          import android.os.Handler
+          import android.os.Looper
+          import android.service.wallpaper.WallpaperService
+          import android.view.MotionEvent
+          import android.view.SurfaceHolder
+          import android.view.View
+          import android.webkit.WebView
+          import java.io.File
+
+          class EyeWallpaperService : WallpaperService() {
+
+              override fun onCreateEngine(): Engine = EyeEngine()
+
+              inner class EyeEngine : Engine(), SensorEventListener {
+                  private val handler = Handler(Looper.getMainLooper())
+                  private var web: WebView? = null
+                  private var visible = false
+                  private var stamp = -1L
+                  private var custom = false
+                  private var sm: SensorManager? = null
+                  private val density = resources.displayMetrics.density
+
+                  private val tick = object : Runnable {
+                      override fun run() {
+                          drawFrame()
+                          if (visible) handler.postDelayed(this, 40)
+                      }
+                  }
+
+                  override fun onCreate(holder: SurfaceHolder) {
+                      super.onCreate(holder)
+                      setTouchEventsEnabled(true)
+                      val wv = WebView(applicationContext)
+                      wv.setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+                      wv.setBackgroundColor(Color.BLACK)
+                      wv.settings.javaScriptEnabled = true
+                      wv.settings.domStorageEnabled = true
+                      web = wv
+                      loadSelected()
+                      sm = getSystemService(Context.SENSOR_SERVICE) as SensorManager
+                  }
+
+                  private fun loadSelected() {
+                      val p = getSharedPreferences("wp", Context.MODE_PRIVATE)
+                      val s = p.getLong("stamp", 0L)
+                      if (s == stamp) return
+                      stamp = s
+                      val name = p.getString("file", "") ?: ""
+                      val f = File(File(filesDir, "html"), name)
+                      custom = name.isNotEmpty() && f.isFile
+                      if (custom) {
+                          web?.loadDataWithBaseURL("https://wallpaper.local/", f.readText(), "text/html", "utf-8", null)
+                      } else {
+                          web?.loadUrl("file:///android_asset/crimson_eye.html")
+                      }
+                  }
+
+                  override fun onSurfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                      super.onSurfaceChanged(holder, format, width, height)
+                      web?.let {
+                          it.measure(
+                              View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                              View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY)
+                          )
+                          it.layout(0, 0, width, height)
+                      }
+                  }
+
+                  override fun onVisibilityChanged(v: Boolean) {
+                      visible = v
+                      handler.removeCallbacks(tick)
+                      if (v) {
+                          web?.onResume()
+                          loadSelected()
+                          val acc = sm?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+                          if (acc != null) sm?.registerListener(this, acc, SensorManager.SENSOR_DELAY_UI)
+                          handler.post(tick)
+                      } else {
+                          sm?.unregisterListener(this)
+                          web?.onPause()
+                      }
+                  }
+
+                  private fun drawFrame() {
+                      val holder = surfaceHolder
+                      var c: Canvas? = null
+                      try {
+                          c = holder.lockCanvas()
+                          val wv = web
+                          if (c != null && wv != null) {
+                              c.drawColor(Color.BLACK)
+                              wv.draw(c)
+                          }
+                      } catch (e: Exception) {
+                      } finally {
+                          if (c != null) {
+                              try { holder.unlockCanvasAndPost(c) } catch (e: Exception) {}
+                          }
+                      }
+                  }
+
+                  override fun onTouchEvent(event: MotionEvent) {
+                      if (custom) {
+                          web?.dispatchTouchEvent(event)
+                          return
+                      }
+                      val x = event.x / density
+                      val y = event.y / density
+                      val a = event.actionMasked
+                      val isDown = a != MotionEvent.ACTION_UP && a != MotionEvent.ACTION_CANCEL
+                      var js = "setTarget(" + x + "," + y + ");down=" + isDown + ";"
+                      if (a == MotionEvent.ACTION_DOWN) js += "glitch=1;"
+                      web?.evaluateJavascript(js, null)
+                  }
+
+                  override fun onSensorChanged(e: SensorEvent) {
+                      val gx = (-e.values[0] / 5f).coerceIn(-1f, 1f)
+                      val gy = ((e.values[2] - 5f) / 5f).coerceIn(-1f, 1f)
+                      if (custom) return
+                      web?.evaluateJavascript("gyro.on=true;gyro.x=" + gx + ";gyro.y=" + gy + ";", null)
+                  }
+
+                  override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+
+                  override fun onDestroy() {
+                      handler.removeCallbacks(tick)
+                      sm?.unregisterListener(this)
+                      web?.destroy()
+                      web = null
+                      super.onDestroy()
+                  }
+              }
+          }
+          EOF
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crimson-eye-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
